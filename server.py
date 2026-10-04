@@ -35,7 +35,7 @@ import uuid
 import logging
 import pathlib
 import warnings
-from typing import Any
+from typing import Any, Annotated
 
 import httpx
 
@@ -47,8 +47,9 @@ warnings.filterwarnings(
     message=r"Field 'lifespan' has an incomplete definition:.*",
 )
 from mcp.server.fastmcp import FastMCP, Image
+from pydantic import BaseModel, ConfigDict, Field
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 logging.getLogger("httpx").setLevel(logging.WARNING)  # keep stdio clean-ish
 
@@ -101,6 +102,9 @@ without content. search returns verbatim matches: cite those, not ai_summary.
 get_context_bundle loads a node with its links; get_node_asset shows its images. Node ids are full 36-character UUIDs and must be passed whole — never
 abbreviate one, and never reconstruct one from a truncated tool result. If an id looks
 cut off, re-fetch the tree rather than guessing.
+
+For targeted content edits, prefer patch_node with the version from get_node.
+Use dry_run=true to preview the diff, then apply with the same expected_version.
 """
 
 if HTTP_MODE:
@@ -433,6 +437,35 @@ async def update_node(vault_id: int, node_id: str, title: str | None = None, con
     if content is not None:
         body["content"] = content
     return await _request("PUT", f"/api/vaults/{vault_id}/nodes/{node_id}", json=body)
+
+class ContentReplacement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    old_text: str = Field(min_length=1, description="Exact literal text in the original content.")
+    new_text: str = Field(description="Replacement text; empty string deletes the match.")
+    expected_matches: int = Field(gt=0, strict=True, description="Required number of non-overlapping matches.")
+
+
+@mcp.tool()
+async def patch_node(vault_id: int, node_id: str,
+                     expected_version: Annotated[int, Field(strict=True, gt=0)],
+                     replacements: Annotated[list[ContentReplacement], Field(min_length=1)],
+                     dry_run: bool = False) -> Any:
+    """Patch content without resending the full node. Read get_node's version first.
+
+    All old_text matches are literal and case-sensitive in the ORIGINAL content:
+    new_text is not searched again. Overlapping replacements, a stale version, or
+    any unexpected match count abort the entire patch. dry_run returns a unified
+    diff and match counts without saving; applying returns the new version without
+    the full content. One changed patch creates one historical version. Existing
+    vault permissions, node write locks and protected sources apply to both modes.
+    """
+    return await _request("PATCH", f"/api/vaults/{vault_id}/nodes/{node_id}/patch", json={
+        "expected_version": expected_version,
+        "replacements": [item.model_dump() for item in replacements],
+        "dry_run": dry_run,
+    })
+
 
 @mcp.tool()
 async def move_node(vault_id: int, node_id: str, parent_id: str | None) -> Any:

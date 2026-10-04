@@ -118,3 +118,25 @@ def test_search_context_bundle_forwards_query_and_bounds(monkeypatch):
     assert kwargs["params"]["seed_limit"] == 3
     assert kwargs["params"]["depth"] == 2
     assert "subtree_root_id" not in kwargs["params"]
+
+
+def test_patch_node_forwards_preconditions_and_dry_run(monkeypatch):
+    calls = _capture(monkeypatch)
+    item = server.ContentReplacement(old_text="old", new_text="[[old]]", expected_matches=1)
+    result = asyncio.run(server.patch_node(7, "node-id", 26, [item], dry_run=True))
+    assert result == {"ok": True}
+    assert calls == [("PATCH", "/api/vaults/7/nodes/node-id/patch", {"json": {
+        "expected_version": 26, "dry_run": True,
+        "replacements": [{"old_text": "old", "new_text": "[[old]]", "expected_matches": 1}],
+    }})]
+
+
+def test_patch_tool_schema_requires_literal_replacement_preconditions():
+    tool = next(tool for tool in asyncio.run(server.mcp.list_tools()) if tool.name == "patch_node")
+    schema = tool.inputSchema
+    assert set(schema["required"]) == {"vault_id", "node_id", "expected_version", "replacements"}
+    assert schema["properties"]["dry_run"]["default"] is False
+    item = schema["$defs"]["ContentReplacement"]
+    assert set(item["required"]) == {"old_text", "new_text", "expected_matches"}
+    assert item["properties"]["old_text"]["minLength"] == 1
+    assert item["additionalProperties"] is False

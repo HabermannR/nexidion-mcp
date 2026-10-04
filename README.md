@@ -1,4 +1,4 @@
-# Nexidion MCP 1.3.0
+# Nexidion MCP 1.4.0
 
 MCP server that exposes the Nexidion knowledge base as tools. Wraps the REST API —
 no raw SQL — so Nexidion's own auth and per-vault permissions still apply.
@@ -11,7 +11,7 @@ It runs in two modes, with **two different identity models**:
 | Reached at | subprocess on stdin/stdout | `https://mcp.nexidion.org/mcp` |
 | Who it acts as | the configured Nexidion user | **the user who logged in**, individually |
 | Auth | login followed by an MCP actor-token exchange | OAuth 2.1 + PKCE (see below) |
-| Tools | all 22 | 21 — **no `delete_node`** |
+| Tools | all 23 | 22 — **no `delete_node`** |
 
 `delete_node` is deliberately not reachable from the public connector: it is
 irreversible, and it is still one Claude Code session away.
@@ -307,8 +307,45 @@ Agent-native retrieval (needs a Nexidion build that has the matching endpoints):
 - `get_context_bundle` loads a node with its parent, children, outlinks and
   backlinks in one bounded call, each with relation, distance and link context.
 - `search_context_bundle` does the same starting from a search query's top hits.
-Writes: `create_node, update_node, move_node, set_summary, create_task` (queues the
+Writes: `create_node, update_node, patch_node, move_node, set_summary, create_task` (queues the
 Nexidion AI agent). `delete_node` (destructive) — **stdio only**.
+
+### Targeted content patches
+
+`patch_node(vault_id, node_id, expected_version, replacements, dry_run=false)`
+requires the matching backend `PATCH /api/vaults/<vault_id>/nodes/<node_id>/patch`.
+Read `get_node` first and pass its `version` as `expected_version`. For example:
+
+```json
+{
+  "vault_id": 7,
+  "node_id": "27cc5022-0370-4543-9cdd-43fafb8d1282",
+  "expected_version": 26,
+  "replacements": [
+    {"old_text": "Example", "new_text": "[[Example]]", "expected_matches": 1}
+  ],
+  "dry_run": true
+}
+```
+
+All replacements use case-sensitive literal matches in the **original** content,
+with non-overlapping occurrences counted per replacement. Inserted text is never
+matched again. Cross-replacement overlaps, duplicate targets, a changed version,
+or any unexpected match count abort the entire call with HTTP 409. Counts and
+versions must be positive integers; `old_text` cannot be empty. An empty `new_text`
+deletes matches. Regex and fuzzy matching are not supported.
+
+Dry-run returns `diff`, `matches` (index, expected and actual counts), `version`,
+`changed`, and `dry_run`, without writing. Re-submit with `dry_run=false` and the
+same expected version to save. A changed patch creates exactly one historical
+version, preserves the title, and invalidates the AI summary. Saving returns the
+new `version` and counts without the full content or diff; a no-op returns the
+existing version. Vault permissions, inherited write locks, and protected source
+restrictions apply equally to dry-run and saving.
+
+Requires Nexidion 4.3.3 or later. Upgrade the application before the connector.
+Published images do not update an already running connector; the public MCP
+requires an explicitly authorized deployment.
 
 ## Claude Code permissions (optional)
 

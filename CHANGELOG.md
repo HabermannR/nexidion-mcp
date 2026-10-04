@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.0
+
+- Add `patch_node` for atomic, literal content replacements guarded by the current
+  node version and expected match counts. Dry-run previews a unified diff. Saves
+  return the new version without resending the full content.
+- Requires Nexidion 4.3.3 or later and its `/nodes/<id>/patch` endpoint. Existing node locks,
+  protected sources, and version history remain authoritative.
+- Existing tool interfaces are unchanged. Both stdio and HTTP expose the patch
+  tool; HTTP continues to exclude `delete_node`.
+
 ## 1.3.0
 
 - `search` requests verbatim snippets: each hit carries `matches` (exact text,
