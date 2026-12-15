@@ -1,4 +1,4 @@
-# Nexidion MCP 1.4.0
+# Nexidion MCP 1.5.0
 
 MCP server that exposes the Nexidion knowledge base as tools. Wraps the REST API —
 no raw SQL — so Nexidion's own auth and per-vault permissions still apply.
@@ -26,7 +26,7 @@ irreversible, and it is still one Claude Code session away.
 ## Files
 - `server.py` — the tools, plus both transports.
 - `oauth.py` — OAuth authorization server for the HTTP mode (state in SQLite).
-- `Dockerfile`, `requirements.txt` — the image the Pi runs.
+- `Dockerfile`, `requirements.txt`, `requirements.lock` — the image and its hash-locked runtime dependencies.
 - `.env` — stdio config: `NEXIDION_BASE_URL`, `NEXIDION_USER`, `NEXIDION_PASSWORD`
   (chmod 600, git-ignored).
 
@@ -65,7 +65,7 @@ cd nexidion-mcp
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.lock
 ```
 
 If `python3 -m venv` is unavailable on Debian or Ubuntu, install the distribution's
@@ -81,7 +81,7 @@ Set-Location nexidion-mcp
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.lock
 ```
 
 If PowerShell blocks `Activate.ps1`, either permit locally created scripts for your
@@ -256,7 +256,7 @@ never bypasses an AI-invisible policy.
 Install the pinned runtime and test dependencies in a clean environment, then run:
 
 ```bash
-python -m pip install -r requirements-dev.txt
+python -m pip install --require-hashes -r requirements-dev.lock
 python -m pytest -q
 ```
 
@@ -293,6 +293,64 @@ kill switch if a token ever leaks:
 ```bash
 docker compose rm -sf mcp && docker volume rm nexidion_mcp-state && docker compose up -d --no-deps mcp
 ```
+
+## Bounded reads (1.5.0, requires Nexidion 4.3.4)
+
+Selecting a vault checks its working instructions and waits for a task; it does not
+load the index. Search by topic, read selected passages, and browse one level for an
+explicit overview. Advanced search and graph options remain available to every model.
+
+- `list_nodes(vault_id, parent_id=null, limit=20, cursor=null)` returns roots by
+  default, or direct children of `parent_id`. It returns `items`, `returned`,
+  `truncated`, `next_cursor`. Items contain complete IDs, titles, parent IDs, and
+  `has_children`; shortened titles carry `title_truncated=true`. There are no note
+  bodies, summaries, access records, or nested descendants. Maximum limit: 50.
+- Legacy MCP `format="tree"` and `format="list"` are **bounded aliases** for the
+  paged format; they no longer return their historical whole-vault shapes.
+- `search` defaults to 3 hits, 1 verbatim snippet of about 250 characters,
+  `include_content=false`, `include_summary=false`. Resume `next_cursor` with the
+  same query and filters. Content/summary opt-ins remain bounded previews.
+- `read_node_passage(vault_id, node_id, offset=0, length=2000, version=null)` returns
+  exact source text, `start_char`, `end_char`, `content_chars`, `version`,
+  `truncated`, and `next_offset`. Offsets count Unicode characters, matching search
+  snippets (JavaScript clients must count code points, not UTF-16 units). Continue
+  with the returned version and offset. A changed current version returns a
+  conflict; restart at offset 0. `historical=true` plus an explicit version reads
+  historical source under the node's **current** access policy.
+- `get_node` returns a bounded first passage. `get_version` supports `offset` and
+  `length` for a historical database version ID. `get_node_versions` pages metadata
+  without including the current note body.
+- `bulk_get_nodes` accepts 1–20 distinct IDs, returns bounded first passages, and
+  pages with `next_cursor`. Continue an individual note with `read_node_passage`.
+- Bundles default to `depth=1`, `max_items=4`, `max_chars=3000`; node bundles omit
+  summaries by default and use 350-character excerpts. Advanced options remain
+  available within the final byte budget. Check truncation and omission metadata;
+  a bundle is not an exhaustive graph listing.
+
+`NEXIDION_READ_MAX_BYTES` configures the serialized UTF-8 text limit (default
+**5120 bytes**, range 2048–65536). Metadata and continuation fields count toward it.
+Read text is emitted as one complete JSON document without a duplicate structured
+payload. Images retain their bounded previews. Mutations, their results, and
+approval behavior are unchanged. Read metrics contain tool name, bytes, item count,
+truncation, and elapsed time, not note text or queries.
+
+Only the documented page/passage tools provide resumable text. Oversized legacy
+vault/task metadata may be returned as an explicitly partial preview; the result
+does not invent a node continuation for task IDs. Asset previews retain complete
+asset IDs so callers can fetch the corresponding image.
+
+Upgrade the Nexidion app API **before** the MCP server in an official release.
+Migrate clients to these envelopes and continuation fields before upgrading MCP;
+consumers expecting complete trees/lists or full `get_node` bodies must change.
+MCP does not fall back to whole-vault reads if the paged API is unavailable.
+Human UI REST tree/list/full-note shapes are retained. The API contract is in
+Nexidion's `docs/paged_reads.md`.
+
+Clients still need a total prompt budget covering system/user/assistant text,
+attachments, tool schemas, tool arguments, reasoning, and accumulated results, with
+space reserved for the answer. A per-result byte limit is not a total token limit.
+Local source changes do not update the public connector; it requires an authorized
+official image release and deployment.
 
 ## Tools
 Reads: `whoami, list_vaults, get_vault, list_nodes, get_node, search (full-text),
@@ -343,7 +401,8 @@ new `version` and counts without the full content or diff; a no-op returns the
 existing version. Vault permissions, inherited write locks, and protected source
 restrictions apply equally to dry-run and saving.
 
-Requires Nexidion 4.3.3 or later. Upgrade the application before the connector.
+The patch endpoint itself requires Nexidion 4.3.3; MCP 1.5.0 as a whole requires
+Nexidion 4.3.4 for paged reads. Upgrade the application before the connector.
 Published images do not update an already running connector; the public MCP
 requires an explicitly authorized deployment.
 

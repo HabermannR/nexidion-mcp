@@ -235,6 +235,8 @@ class NexidionOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, 
 
     # --- authorize: park the request, send the human to our login page ---
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+        if params.resource is not None and str(params.resource) != f"{self.public_url}/mcp":
+            raise AuthorizeError('invalid_request', 'The requested resource is not this Nexidion MCP endpoint.')
         self.store.sweep()
         txn = secrets.token_urlsafe(32)
         self.store.put_txn(txn, {"client_id": client.client_id, "params": params.model_dump(mode="json")})
@@ -338,7 +340,8 @@ class NexidionOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, 
             return None
         client_id, subject, scopes, expires_at = row
         return AccessToken(
-            token=token, client_id=client_id, scopes=scopes, expires_at=int(expires_at), subject=subject
+            token=token, client_id=client_id, scopes=scopes, expires_at=int(expires_at), subject=subject,
+            resource=f"{self.public_url}/mcp",
         )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:

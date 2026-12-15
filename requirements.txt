@@ -1,5 +1,10 @@
-mcp==1.28.1
+mcp==1.30.0
 httpx==0.28.1
-PyJWT==2.10.1
+PyJWT==2.15.0
 uvicorn==0.51.0
-python-multipart==0.0.20
+python-multipart==0.0.31
+# Security floors are explicit so a clean release cannot resolve vulnerable builds.
+cryptography==50.0.0
+certifi==2026.10.18
+# The installer ships in the image too; keep its audited version in the lock.
+pip==26.3.1

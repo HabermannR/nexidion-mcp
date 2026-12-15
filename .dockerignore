@@ -1,8 +1,10 @@
-# The Dockerfile copies only requirements.txt, server.py, oauth.py.
+# The Dockerfile copies only requirements.txt and the MCP Python modules.
 # Everything else is context bloat — and .env holds the mcp user's password,
 # which has no business being uploaded to a builder.
 .venv/
 __pycache__/
+**/__pycache__/
+.pytest_cache/
 .env
 oauth_state.db
 .git/

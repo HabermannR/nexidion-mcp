@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.0 — prepared locally, not published
+
+- Bound serialized read text to 5 KiB by default, including metadata and continuation.
+- Page one vault level at a time; legacy tree/list options use the bounded page API.
+- Add version-checked source passages and paged search, version history, and batches.
+- Selecting a vault checks working instructions without preloading the index.
+- Keep advanced retrieval options, writes, approvals, and HTTP delete restrictions.
+- Requires Nexidion 4.3.4. Clients expecting full trees or full notes must migrate
+  to the documented envelopes and refresh their tool schemas after deployment.
+- Stay on MCP SDK 1.x with security fixes; validate the MCP token resource, retain
+  existing opaque OAuth state, and lock runtime/test dependencies with hashes.
+
 ## 1.4.0
 
 - Add `patch_node` for atomic, literal content replacements guarded by the current

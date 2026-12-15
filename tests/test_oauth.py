@@ -5,6 +5,7 @@ from mcp.server.auth.provider import RegistrationError
 from mcp.shared.auth import OAuthClientInformationFull
 
 import oauth
+from mcp.server.auth.provider import AuthorizationParams, AuthorizeError
 
 
 def _client(*uris, name="Claude"):
@@ -55,3 +56,22 @@ def test_login_page_escapes_and_names_the_recipient():
                               client="<img src=x>", target="claude.ai").body.decode()
     assert "<script>" not in page and "<img" not in page and "<b>bad" not in page
     assert "claude.ai" in page
+
+
+def test_tokens_are_bound_to_this_mcp_resource_and_refresh_preserves_it(provider):
+    tokens = provider._issue('c1', '42', [oauth.SCOPE])
+    access = asyncio.run(provider.load_access_token(tokens.access_token))
+    assert access.resource == 'https://mcp.example/mcp'
+    assert access.subject == '42'
+    refresh = asyncio.run(provider.load_refresh_token(_client('http://localhost/cb'), tokens.refresh_token))
+    rotated = asyncio.run(provider.exchange_refresh_token(_client('http://localhost/cb'), refresh, []))
+    assert asyncio.run(provider.load_refresh_token(_client('http://localhost/cb'), tokens.refresh_token)) is None
+    assert asyncio.run(provider.load_access_token(rotated.access_token)).resource == access.resource
+
+
+def test_authorization_rejects_another_resource_before_parking_login(provider):
+    params = AuthorizationParams(redirect_uri='http://localhost/cb',
+        redirect_uri_provided_explicitly=True, code_challenge='challenge',
+        state='test-state', scopes=[oauth.SCOPE], resource='https://other.example/mcp')
+    with pytest.raises(AuthorizeError):
+        asyncio.run(provider.authorize(_client('http://localhost/cb'), params))

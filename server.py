@@ -35,11 +35,12 @@ import uuid
 import logging
 import pathlib
 import warnings
+import functools
 from typing import Any, Annotated
 
 import httpx
 
-# MCP 1.28.1 currently triggers this harmless Pydantic settings warning while
+# Some MCP 1.x/Pydantic combinations trigger this harmless settings warning while
 # resolving FastMCP's forward-referenced lifespan type. It does not affect tool
 # schemas or runtime behavior and would otherwise pollute stdio protocol logs.
 warnings.filterwarnings(
@@ -48,8 +49,10 @@ warnings.filterwarnings(
 )
 from mcp.server.fastmcp import FastMCP, Image
 from pydantic import BaseModel, ConfigDict, Field
+from mcp.types import CallToolResult, TextContent
+from response_budget import bound as bound_read, dumps as read_json
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 logging.getLogger("httpx").setLevel(logging.WARNING)  # keep stdio clean-ish
 
@@ -75,6 +78,9 @@ HTTP_MODE = "--http" in sys.argv
 BASE_URL = os.environ.get("NEXIDION_BASE_URL", "http://192.168.178.63:5001").rstrip("/")
 USERNAME = os.environ.get("NEXIDION_USER", "mcp")
 PASSWORD = os.environ.get("NEXIDION_PASSWORD", "")
+READ_MAX_BYTES = int(os.environ.get("NEXIDION_READ_MAX_BYTES", "5120"))
+if not 2048 <= READ_MAX_BYTES <= 65536:
+    raise ValueError("NEXIDION_READ_MAX_BYTES must be between 2048 and 65536.")
 
 # Title of the per-vault working-instructions node (see INSTRUCTIONS below).
 INSTRUCTIONS_TITLE = os.environ.get("NEXIDION_INSTRUCTIONS_TITLE", "CLAUDE.md")
@@ -97,11 +103,17 @@ quarantined nodes require an explicit include_quarantined=true request from the 
 write-locked nodes refuse mutations. These decisions are deliberate: do not route
 around them through another tool. Report the policy decision to the user and move on.
 
-Prefer list_nodes(format="tree") to discover node ids: it returns titles and summaries
-without content. search returns verbatim matches: cite those, not ai_summary.
-get_context_bundle loads a node with its links; get_node_asset shows its images. Node ids are full 36-character UUIDs and must be passed whole — never
-abbreviate one, and never reconstruct one from a truncated tool result. If an id looks
-cut off, re-fetch the tree rather than guessing.
+Selecting a vault only selects the workspace: check its working instructions, confirm
+readiness, and wait for a task. Do not preload its index or notes.
+For a topic, start with search (3 hits, one short verbatim snippet each); cite source
+text, not ai_summary. For an explicit overview, list_nodes returns one level, one page
+at a time (root first, then parent_id). Follow next_cursor only when needed.
+Read selected evidence with read_node_passage; pass its version with next_offset on
+continuation. A changed version requires restarting. Bundles add related material
+within a small budget. Advanced filters and graph options remain available, but all
+text reads have a serialized byte limit, including metadata. Stop when you have enough
+evidence. Truncated output is incomplete; use its continuation rather than guessing.
+Node ids are complete UUIDs. Keep them whole. get_node_asset shows a node's images.
 
 For targeted content edits, prefer patch_node with the version from get_node.
 Use dry_run=true to preview the diff, then apply with the same expected_version.
@@ -133,6 +145,7 @@ if HTTP_MODE:
         auth=AuthSettings(
             issuer_url=PUBLIC_URL,
             resource_server_url=f"{PUBLIC_URL}/mcp",
+            validate_token_resource=True,
             client_registration_options=ClientRegistrationOptions(
                 enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE]
             ),
@@ -238,102 +251,188 @@ async def _request(method: str, path: str, *, raw: bool = False, **kwargs: Any) 
         return r.json()
 
 # ================================ READ TOOLS ===================================
-@mcp.tool()
+
+def read_tool():
+    """Register a text-only read with a final wire budget; preserve direct-call APIs."""
+    def register(fn):
+        @functools.wraps(fn)
+        async def wrapped(*args, **kwargs):
+            started = time.monotonic()
+            try:
+                data = await fn(*args, **kwargs)
+                bounded = bound_read(data, READ_MAX_BYTES, tool_name=fn.__name__)
+                text = read_json(bounded)
+            except Exception as exc:
+                # API errors can contain arbitrary server text; do not copy it to logs.
+                message = str(exc)
+                if message.startswith('Nexidion API 409:'):
+                    reason = 'Source or index changed. Restart the read without a cursor, at offset 0.'
+                elif message.startswith('Nexidion API 403:'):
+                    reason = 'Access refused by vault or node policy. Do not retry through other tools.'
+                elif message.startswith('Nexidion API 400:'):
+                    reason = 'Invalid read parameters or expired/mismatched cursor. Restart without a cursor.'
+                else:
+                    reason = 'Check access, read parameters, and paged API compatibility.'
+                raise RuntimeError(f"{fn.__name__} failed. {reason}") from None
+            rows = bounded if isinstance(bounded, list) else next(
+                (bounded[k] for k in ('items', 'results', 'assets') if isinstance(bounded, dict)
+                 and isinstance(bounded.get(k), list)), [])
+            logging.getLogger('nexidion.reads').info(
+                'tool=%s bytes=%d items=%d truncated=%s elapsed_ms=%d', fn.__name__,
+                len(text.encode('utf-8')), len(rows),
+                isinstance(bounded, dict) and bounded.get('truncated', False),
+                int((time.monotonic() - started) * 1000))
+            return CallToolResult(content=[TextContent(type='text', text=text)])
+        mcp.tool(structured_output=False)(wrapped)
+        return fn
+    return register
+@read_tool()
 async def whoami() -> Any:
     """Which Nexidion user am I acting as? Useful to confirm whose vaults and
     permissions these tools are operating under."""
     return await _request("GET", "/api/auth/me")
 
-@mcp.tool()
+@read_tool()
 async def list_vaults() -> Any:
     """List all vaults you can access (id, name, ...)."""
     return await _request("GET", "/api/vaults/")
 
-@mcp.tool()
+@read_tool()
 async def get_vault(vault_id: int) -> Any:
     """Get details/metadata for a single vault by id."""
     return await _request("GET", f"/api/vaults/{vault_id}")
 
-@mcp.tool()
-async def list_nodes(vault_id: int, format: str = "tree", include_quarantined: bool = False) -> Any:
-    """List the nodes of a vault. format='tree' (hierarchy: ids, titles, summaries) or
-    'list' (flat, and includes the FULL CONTENT of every node — large vaults will
-    overflow the result and get truncated; prefer 'tree' plus get_node).
-    Quarantined subtrees require explicit include_quarantined=true."""
+@read_tool()
+async def list_nodes(vault_id: int, format: str = "page", include_quarantined: bool = False,
+                     parent_id: str | None = None, limit: int = 20, cursor: str | None = None) -> Any:
+    """Browse one level only for an explicit overview, not when selecting a vault.
+    Omit parent_id for roots; set it to a returned ID for children. limit 1..50.
+    Returns items (id, parent_id, title, has_children), returned, truncated, next_cursor.
+    Resume with the same parent/filter and next_cursor. Titles may be marked shortened.
+    Legacy format='tree' and 'list' are bounded aliases for 'page'; neither loads
+    descendants or full notes. Search by topic instead when you have a question."""
+    if format not in ('page', 'tree', 'list'):
+        raise ValueError("format must be page, tree, or list.")
     return await _request("GET", f"/api/vaults/{vault_id}/nodes/", params={
-        "format": format, "include_quarantined": str(include_quarantined).lower(),
+        "format": "page", "include_quarantined": str(include_quarantined).lower(),
+        "limit": limit, **({'parent_id': parent_id} if parent_id else {}),
+        **({'cursor': cursor} if cursor else {}), "max_bytes": READ_MAX_BYTES,
     })
 
-@mcp.tool()
+@read_tool()
 async def get_node(vault_id: int, node_id: str, version: int | None = None,
                    include_quarantined: bool = False) -> Any:
-    """Get one node's full content. Optional `version` fetches a historical version.
-    Quarantined content requires explicit include_quarantined=true."""
-    params: dict[str, Any] = {"include_quarantined": str(include_quarantined).lower()}
+    """Read the first bounded passage of a known node. Prefer read_node_passage for
+    offsets and continuation. Optional version selects a historical version; continue
+    it with read_node_passage(historical=true). Returns exact source content, start_char,
+    end_char, content_chars, truncated and next_offset; never assume a full note."""
+    params: dict[str, Any] = {"include_quarantined": str(include_quarantined).lower(),
+                              "format": "passage", "max_bytes": READ_MAX_BYTES}
     if version is not None:
         params["version"] = version
+        params['historical'] = 'true'
     return await _request("GET", f"/api/vaults/{vault_id}/nodes/{node_id}", params=params)
 
-@mcp.tool()
-async def search(vault_id: int, query: str, limit: int = 20, snippet_length: int = 600,
-                 max_snippets: int = 3, include_content: bool = False,
-                 include_summary: bool = True, subtree_root_id: str | None = None,
+
+@read_tool()
+async def read_node_passage(vault_id: int, node_id: str, offset: int = 0, length: int = 2000,
+                           version: int | None = None, include_quarantined: bool = False,
+                           historical: bool = False) -> Any:
+    """Read exact source text for a known ID, starting at a Unicode character offset.
+    length 1..20000 is a requested maximum; byte limits may shorten it. Continue at
+    next_offset with the returned version (required after offset 0). A version change
+    returns an error: restart at 0 to use the new source. null next_offset means EOF.
+    Search matches use these same character offsets and versions. Set historical=true
+    with an explicit version to read immutable historical source instead of checking
+    that the current version is unchanged."""
+    params = {"format": "passage", "offset": offset, "length": length,
+              "include_quarantined": str(include_quarantined).lower(), "max_bytes": READ_MAX_BYTES}
+    if version is not None:
+        params['version'] = version
+    if historical:
+        if version is None:
+            raise ValueError('historical requires a version.')
+        params['historical'] = 'true'
+    return await _request("GET", f"/api/vaults/{vault_id}/nodes/{node_id}", params=params)
+
+@read_tool()
+async def search(vault_id: int, query: str, limit: int = 3, snippet_length: int = 250,
+                 max_snippets: int = 1, include_content: bool = False,
+                 include_summary: bool = False, subtree_root_id: str | None = None,
                  content_kind: str | None = None, authority: str | None = None,
-                 include_quarantined: bool = False) -> Any:
+                 include_quarantined: bool = False, cursor: str | None = None) -> Any:
     """Full-text search a vault (title + content + AI summary), ranked.
 
     Each hit carries `matches`: verbatim passages from the node's CURRENT content with
     start_char/end_char, heading_path and version. Treat those as the evidence and the
     ai_summary only as a navigation aid — it may be stale or interpretive. When
     `summary_only` is true the node matched through its summary alone; read the node
-    before relying on it. Full node content is omitted unless include_content=true.
-    Optional filters: subtree_root_id, content_kind, authority. limit 1..100."""
+    before relying on it. Returns results, returned, truncated and next_cursor.
+    Resume with the same query/filters and cursor. Content/summary opt-ins remain
+    bounded previews: read_node_passage provides the rest. limit 1..50."""
     params: dict[str, Any] = {
         "q": query, "limit": limit, "snippets": "true",
         "snippet_length": snippet_length, "max_snippets": max_snippets,
         "include_content": str(include_content).lower(),
         "include_summary": str(include_summary).lower(),
         "include_quarantined": str(include_quarantined).lower(),
+        "format": "page", "max_bytes": READ_MAX_BYTES,
     }
     for key, value in (("subtree_root_id", subtree_root_id), ("content_kind", content_kind),
-                       ("authority", authority)):
+                       ("authority", authority), ("cursor", cursor)):
         if value:
             params[key] = value
     return await _request("GET", f"/api/vaults/{vault_id}/nodes/full-search", params=params)
 
-@mcp.tool()
+@read_tool()
 async def find_node_by_title(vault_id: int, title: str,
                              include_quarantined: bool = False) -> Any:
-    """Find a node by (near-)exact title within a vault."""
+    """Find one node by (near-)exact title, returning a bounded first passage.
+    Check CLAUDE.md when selecting a vault. If truncated, follow read_node_passage
+    with the returned version and next_offset to finish its working instructions."""
     return await _request("GET", f"/api/vaults/{vault_id}/nodes/", params={
         "title": title, "include_quarantined": str(include_quarantined).lower(),
+        "format": "page", "max_bytes": READ_MAX_BYTES,
     })
 
-@mcp.tool()
+@read_tool()
 async def get_node_versions(vault_id: int, node_id: str,
-                            include_quarantined: bool = False) -> Any:
-    """List the version history of a node (current full, older as stubs)."""
+                            include_quarantined: bool = False, limit: int = 20,
+                            cursor: str | None = None) -> Any:
+    """Page through version metadata, newest first, without note bodies.
+    Follow next_cursor with the same node. Read a selected item with get_version,
+    passing its id as version_id (its version number is a separate field)."""
     return await _request("GET", f"/api/vaults/{vault_id}/nodes/{node_id}/versions", params={
         "include_quarantined": str(include_quarantined).lower(),
+        "format": "page", "limit": limit, "max_bytes": READ_MAX_BYTES,
+        **({'cursor': cursor} if cursor else {}),
     })
 
-@mcp.tool()
+@read_tool()
 async def get_version(vault_id: int, node_id: str, version_id: int,
-                      include_quarantined: bool = False) -> Any:
-    """Load the full content of one historical version of a node."""
+                      include_quarantined: bool = False, offset: int = 0, length: int = 2000) -> Any:
+    """Read a bounded passage of one historical version by its database version ID.
+    Continue with next_offset as offset and the same version_id. Current node access
+    policies still apply to historical versions."""
     return await _request("GET", f"/api/vaults/{vault_id}/nodes/{node_id}/versions/{version_id}", params={
         "include_quarantined": str(include_quarantined).lower(),
+        "format": "passage", "offset": offset, "length": length, "max_bytes": READ_MAX_BYTES,
     })
 
-@mcp.tool()
+@read_tool()
 async def bulk_get_nodes(vault_id: int, node_ids: list[str],
-                         include_quarantined: bool = False) -> Any:
-    """Fetch the current content of several nodes at once by their ids."""
-    return await _request("POST", f"/api/vaults/{vault_id}/nodes/bulk-get", json={
-        "node_ids": node_ids, "include_quarantined": include_quarantined,
+                         include_quarantined: bool = False, cursor: str | None = None) -> Any:
+    """Read bounded first passages for 1..20 known IDs. For discovery, use search.
+    Returns items and next_cursor; continue with the same IDs and cursor. Individual
+    notes may have next_offset: read their remaining source with read_node_passage."""
+    if not 1 <= len(node_ids) <= 20:
+        raise ValueError('Supply between 1 and 20 node IDs.')
+    return await _request("POST", f"/api/vaults/{vault_id}/nodes/bulk-get",
+                          params={"format": "page", "max_bytes": READ_MAX_BYTES}, json={
+        "node_ids": node_ids, "include_quarantined": include_quarantined, "cursor": cursor,
     })
 
-@mcp.tool()
+@read_tool()
 async def list_node_assets(vault_id: int, node_id: str, include_quarantined: bool = False) -> Any:
     """List the images embedded in a node (current content and summary), in document
     order: asset_id, alt_text, caption, mime_type, dimensions, byte size, source page.
@@ -354,13 +453,13 @@ async def get_node_asset(vault_id: int, node_id: str, asset_id: str, max_px: int
                 "include_quarantined": str(include_quarantined).lower()})
     return Image(data=data, format="jpeg" if "jpeg" in content_type else "png")
 
-@mcp.tool()
+@read_tool()
 async def get_context_bundle(vault_id: int, node_id: str, depth: int = 1,
                              include_parent: bool = True, include_children: bool = True,
                              include_outlinks: bool = True, include_backlinks: bool = True,
-                             include_content: str = "snippets", snippet_chars: int = 1200,
-                             include_summaries: bool = True, max_items: int = 30,
-                             max_chars: int = 30000, include_quarantined: bool = False) -> Any:
+                             include_content: str = "snippets", snippet_chars: int = 350,
+                             include_summaries: bool = False, max_items: int = 4,
+                             max_chars: int = 3000, include_quarantined: bool = False) -> Any:
     """Load a node together with its graph neighbourhood in one call: parent, children,
     [[wiki-link]] outlinks and backlinks, breadth-first up to `depth` (max 3).
 
@@ -379,11 +478,13 @@ async def get_context_bundle(vault_id: int, node_id: str, depth: int = 1,
         "include_summaries": str(include_summaries).lower(),
         "max_items": max_items, "max_chars": max_chars,
         "include_quarantined": str(include_quarantined).lower(),
+        "include_assets_metadata": "false",
+        "max_bytes": READ_MAX_BYTES,
     })
 
-@mcp.tool()
-async def search_context_bundle(vault_id: int, query: str, seed_limit: int = 5, depth: int = 1,
-                                max_items: int = 30, max_chars: int = 30000,
+@read_tool()
+async def search_context_bundle(vault_id: int, query: str, seed_limit: int = 2, depth: int = 1,
+                                max_items: int = 4, max_chars: int = 3000,
                                 include_content: str = "snippets", subtree_root_id: str | None = None,
                                 include_quarantined: bool = False) -> Any:
     """Answer 'read everything relevant to X' in one call: search for up to seed_limit
@@ -395,12 +496,14 @@ async def search_context_bundle(vault_id: int, query: str, seed_limit: int = 5, 
         "q": query, "seed_limit": seed_limit, "depth": depth, "max_items": max_items,
         "max_chars": max_chars, "include_content": include_content,
         "include_quarantined": str(include_quarantined).lower(),
+        "include_summaries": "false", "snippet_chars": 350,
+        "max_bytes": READ_MAX_BYTES,
     }
     if subtree_root_id:
         params["subtree_root_id"] = subtree_root_id
     return await _request("GET", f"/api/vaults/{vault_id}/nodes/context-search", params=params)
 
-@mcp.tool()
+@read_tool()
 async def list_tasks(vault_id: int, status: str | None = None, limit: int = 20,
                      include_quarantined: bool = False) -> Any:
     """List AI agent tasks for a vault. Optional status: pending/processing/completed/failed."""
@@ -412,7 +515,7 @@ async def list_tasks(vault_id: int, status: str | None = None, limit: int = 20,
         params["status"] = status
     return await _request("GET", "/api/tasks", params=params)
 
-@mcp.tool()
+@read_tool()
 async def get_task(task_id: str, include_quarantined: bool = False) -> Any:
     """Get one AI agent task (status, logs, result) by its id."""
     return await _request("GET", f"/api/tasks/{task_id}", params={
