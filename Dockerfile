@@ -4,7 +4,7 @@ LABEL org.opencontainers.image.title="Nexidion MCP" \
 
 WORKDIR /app
 
-COPY requirements.txt requirements.lock ./
+COPY requirements/requirements.txt requirements/requirements.lock ./
 RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 
 COPY server.py oauth.py response_budget.py ./

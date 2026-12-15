@@ -11,7 +11,7 @@ It runs in two modes, with **two different identity models**:
 | Reached at | subprocess on stdin/stdout | `https://mcp.nexidion.org/mcp` |
 | Who it acts as | the configured Nexidion user | **the user who logged in**, individually |
 | Auth | login followed by an MCP actor-token exchange | OAuth 2.1 + PKCE (see below) |
-| Tools | all 23 | 22 — **no `delete_node`** |
+| Tools | all 24 | 23, excluding `delete_node` |
 
 `delete_node` is deliberately not reachable from the public connector: it is
 irreversible, and it is still one Claude Code session away.
@@ -23,12 +23,13 @@ irreversible, and it is still one Claude Code session away.
 > process, speak MCP, or present MCP tools to the model. Use an MCP-capable client
 > as the application around the model, and configure that client as shown below.
 
-## Files
-- `server.py` — the tools, plus both transports.
-- `oauth.py` — OAuth authorization server for the HTTP mode (state in SQLite).
-- `Dockerfile`, `requirements.txt`, `requirements.lock` — the image and its hash-locked runtime dependencies.
-- `.env` — stdio config: `NEXIDION_BASE_URL`, `NEXIDION_USER`, `NEXIDION_PASSWORD`
-  (chmod 600, git-ignored).
+## Project layout
+
+- `server.py` is the entry point for stdio and HTTP. `oauth.py` handles HTTP authorization and `response_budget.py` bounds read responses.
+- [requirements/](requirements/) contains the runtime and test dependency lists and their hash-locked versions.
+- [tests/](tests/) contains the test suite, local smoke test, test Dockerfile, and [image checks](tests/release/).
+- [Release notes](docs/releases/) cover compatibility and upgrade instructions. See the [changelog](CHANGELOG.md) for a summary.
+- `Dockerfile` builds the production image. Local stdio credentials belong in the ignored `.env` beside `server.py`.
 
 ## Fresh stdio installation
 
@@ -65,7 +66,7 @@ cd nexidion-mcp
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install --require-hashes -r requirements.lock
+python -m pip install --require-hashes -r requirements/requirements.lock
 ```
 
 If `python3 -m venv` is unavailable on Debian or Ubuntu, install the distribution's
@@ -81,7 +82,7 @@ Set-Location nexidion-mcp
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install --require-hashes -r requirements.lock
+python -m pip install --require-hashes -r requirements/requirements.lock
 ```
 
 If PowerShell blocks `Activate.ps1`, either permit locally created scripts for your
@@ -256,13 +257,20 @@ never bypasses an AI-invisible policy.
 Install the pinned runtime and test dependencies in a clean environment, then run:
 
 ```bash
-python -m pip install --require-hashes -r requirements-dev.lock
+python -m pip install --require-hashes -r requirements/requirements-dev.lock
 python -m pytest -q
 ```
 
 The committed tests cover stdio actor-token exchange, HTTP MCP claims, and policy
-option forwarding. `local_smoke_test.py` exercises initialization and authentication
+option forwarding. `tests/smoke_local.py` exercises initialization and authentication
 against an explicitly selected local Nexidion instance.
+
+To run the suite in Docker, use the repository root as the build context.
+
+```bash
+docker build -f tests/Dockerfile -t nexidion-mcp-tests .
+docker run --rm --network none nexidion-mcp-tests
+```
 
 ### Config (set by compose on the Pi, not by `.env`)
 | var | value |
@@ -276,11 +284,9 @@ against an explicitly selected local Nexidion instance.
 Cross-build on WSL, push to Hub, pin by digest — same rule as the app, so there is
 always a digest to roll back to:
 ```bash
-docker buildx build --builder nxbuilder --platform linux/arm64 \
+docker buildx build --builder nxbuilder --platform linux/amd64,linux/arm64 \
   -f Dockerfile -t rhabermann/nexidion-mcp:vN --push .
 docker buildx imagetools inspect rhabermann/nexidion-mcp:vN --format '{{.Manifest.Digest}}'
-# then on the Pi: put that digest in ~/nexidion/docker-compose.yml
-ssh rhab@192.168.178.63 'cd ~/nexidion && docker compose pull mcp && docker compose up -d --no-deps mcp'
 ```
 
 Only clients whose redirect URIs are on allowed hosts may register
@@ -353,7 +359,7 @@ Local source changes do not update the public connector; it requires an authoriz
 official image release and deployment.
 
 ## Tools
-Reads: `whoami, list_vaults, get_vault, list_nodes, get_node, search (full-text),
+Reads: `whoami, list_vaults, get_vault, list_nodes, get_node, read_node_passage, search (full-text),
 find_node_by_title, get_node_versions, get_version, bulk_get_nodes, list_tasks, get_task`.
 
 Agent-native retrieval (needs a Nexidion build that has the matching endpoints):

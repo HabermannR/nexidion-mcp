@@ -1,12 +1,16 @@
-# The Dockerfile copies only requirements.txt and the MCP Python modules.
-# Everything else is context bloat — and .env holds the mcp user's password,
-# which has no business being uploaded to a builder.
-.venv/
-__pycache__/
+# Only the runtime, dependency files and tests are Docker build inputs.
+**
+!server.py
+!oauth.py
+!response_budget.py
+!requirements/
+!requirements/requirements*.txt
+!requirements/requirements*.lock
+!pytest.ini
+!tests/
+!tests/**/*.py
+**/.local/
+**/.env*
+**/*.md
+**/*.db*
 **/__pycache__/
-.pytest_cache/
-.env
-oauth_state.db
-.git/
-.idea/
-*.md

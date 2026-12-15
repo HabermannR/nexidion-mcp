@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.5.0 — prepared locally, not published
+## [1.5.0](docs/releases/1.5.0.md) — 2026-12-15
 
 - Bound serialized read text to 5 KiB by default, including metadata and continuation.
 - Page one vault level at a time; legacy tree/list options use the bounded page API.
@@ -12,7 +12,7 @@
 - Stay on MCP SDK 1.x with security fixes; validate the MCP token resource, retain
   existing opaque OAuth state, and lock runtime/test dependencies with hashes.
 
-## 1.4.0
+## [1.4.0](docs/releases/1.4.0.md)
 
 - Add `patch_node` for atomic, literal content replacements guarded by the current
   node version and expected match counts. Dry-run previews a unified diff. Saves

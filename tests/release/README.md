@@ -42,5 +42,5 @@ bootstrap-only rebuild, not as evidence of a complete index walk.
 
 Remove the dedicated containers, anonymous test volumes, and network afterward.
 Retain the tested local candidate images and record their IDs separately from
-any later published registry digests. The larger release procedure remains in
-Nexidion's `TODO_4.3.4.md` and private infrastructure runbook.
+any later published registry digests. See the [release notes](../../docs/releases/)
+for version compatibility and upgrade order.
